@@ -206,11 +206,29 @@ if HAS_NUMBA:
         return row
 
 
-def build_qubo_matrix(I, R, alpha=0.5, k=None):
-    """Eq. (4): Q = (1-α) R - α diag(I).
+def auto_lambda_k(I, alpha, margin=2.0):
+    """λ_k large enough that no feature pays for itself past the k-th.
+
+    Adding one feature beyond k costs λ_k; the most any feature can return is
+    α·max(I), because redundancy only ever adds. ``margin`` keeps a factor of
+    safety over that bound.
+    """
+    I = np.asarray(I, dtype=np.float64).ravel()
+    peak = float(np.max(np.abs(I))) if I.size else 0.0
+    return float(margin) * float(alpha) * max(peak, 1e-12)
+
+
+def build_qubo_matrix(I, R, alpha=0.5, k=None, lambda_k=0.0):
+    """Eq. (4): Q = (1-α) R - α diag(I), optionally + λ_k (Σx − k)².
 
     If k is set, R is scaled by 1/(k-1) as in the authors' solver
     (qfeatures/annealing_functions.py) so unconstrained QUBO yields ~k bits.
+
+    ``lambda_k`` adds the explicit cardinality term. α alone cannot always
+    reach k: when |F*|(α) steps over the target, no α produces a k-sized
+    optimum and bisection converges onto the step instead (see
+    ``scan_alpha_cardinality``). Expanding λ_k(Σx − k)² over binary x gives
+    λ_k Σ_{i≠j} x_i x_j + λ_k(1 − 2k) Σ_i x_i, dropping the constant λ_k k².
     """
     I = np.asarray(I, dtype=np.float64).ravel()
     R = np.asarray(R, dtype=np.float64)
@@ -218,7 +236,74 @@ def build_qubo_matrix(I, R, alpha=0.5, k=None):
     np.fill_diagonal(R_use, 0.0)
     if k is not None and k > 1:
         R_use = R_use / (k - 1)
-    return (1.0 - alpha) * R_use - alpha * np.diag(I)
+    Q = (1.0 - alpha) * R_use - alpha * np.diag(I)
+    lam = float(lambda_k or 0.0)
+    if lam > 0.0:
+        if k is None:
+            raise ValueError("lambda_k needs a target k")
+        Q += lam
+        Q[np.diag_indices_from(Q)] -= 2.0 * lam * int(k)
+    return Q
+
+
+def inert_features(I, R, tol=1e-12):
+    """Features whose one-bit energy change is identically zero.
+
+    ``_quantile_bin_1d`` collapses to a single bin when a gene is flat over
+    more than (1 − 1/n_bins) of the samples, so its I and its whole R row are
+    exactly 0. Such a gene sits at ΔE = 0: a descent from the all-zero mask
+    never switches it on, a descent from a random mask never switches it off,
+    and both masks are local minima of the same energy. A large inert set is
+    what makes |F*| bimodal across α probes.
+    """
+    I = np.asarray(I, dtype=np.float64).ravel()
+    R = np.asarray(R, dtype=np.float64)
+    row_peak = np.max(np.abs(R), axis=1) if R.size else np.zeros_like(I)
+    return np.flatnonzero((np.abs(I) <= tol) & (row_peak <= tol))
+
+
+def refine_to_cardinality(Q, x, k, max_swaps=2000):
+    """Bring a mask to exactly k ones, then swap one-in/one-out on Q.
+
+    ``Q`` must be the matrix without λ_k: at fixed |x| the penalty is a
+    constant, so it cannot rank one k-set above another. Trimming drops the
+    feature whose removal costs least, padding adds the one whose addition
+    gains most, and each swap takes the (out, in) pair with the largest drop
+    in xᵀQx until none lowers it.
+    """
+    Q = np.asarray(Q, dtype=np.float64)
+    Q = 0.5 * (Q + Q.T)
+    x = np.asarray(x, dtype=np.int64).ravel().copy()
+    k = int(k)
+    d = np.diag(Q)
+    g = Q @ x.astype(np.float64)
+    while int(x.sum()) > k:
+        on = np.flatnonzero(x == 1)
+        i = int(on[np.argmin(-(2.0 * g[on] - d[on]))])
+        x[i] = 0
+        g -= Q[:, i]
+    while int(x.sum()) < k:
+        off = np.flatnonzero(x == 0)
+        j = int(off[np.argmin(d[off] + 2.0 * g[off])])
+        x[j] = 1
+        g += Q[:, j]
+    for _ in range(int(max_swaps)):
+        on = np.flatnonzero(x == 1)
+        off = np.flatnonzero(x == 0)
+        if on.size == 0 or off.size == 0:
+            break
+        out_gain = -(2.0 * g[on] - d[on])
+        in_gain = d[off] + 2.0 * g[off]
+        total = out_gain[:, None] + in_gain[None, :] - 2.0 * Q[np.ix_(on, off)]
+        a, b = np.unravel_index(int(np.argmin(total)), total.shape)
+        if total[a, b] >= -1e-12:
+            break
+        i, j = int(on[a]), int(off[b])
+        x[i] = 0
+        g -= Q[:, i]
+        x[j] = 1
+        g += Q[:, j]
+    return x
 
 
 def _qubo_dict(Q, show_progress=False):
@@ -360,11 +445,15 @@ def _solve_tabu(Q, num_reads, seed, to_ms):
     return payload_out
 
 
-def diagnose_qubo_solution(Q, vec, energy=None, k=None):
+def diagnose_qubo_solution(Q, vec, energy=None, k=None, Q_base=None):
     """Acceptance checks: energy vs empty/singleton, and |F*| vs target k.
 
     A minimizer of FᵀQF must beat the empty mask (E=0) and the best singleton
     (E=min Q_ii). Positive energy is not an optimum. Returns a dict; prints a report.
+
+    ``Q_base`` is the same Q without the λ_k(Σx − k)² term. The penalty shifts
+    every energy by λ_k((|F|−k)² − k²), so the empty/singleton comparison is
+    only meaningful on the unpenalised matrix; pass it to keep that check.
     """
     Q = np.asarray(Q, dtype=np.float64)
     vec = np.asarray(vec, dtype=int).ravel()
@@ -372,6 +461,13 @@ def diagnose_qubo_solution(Q, vec, energy=None, k=None):
     n_sel = int(vec.sum())
     e = float(energy) if energy is not None else _energy(Q, vec)
     e_re = _energy(Q, vec)
+    e_base = None
+    if Q_base is not None:
+        Q_base = np.asarray(Q_base, dtype=np.float64)
+        e_base = _energy(Q_base, vec)
+        Q = Q_base
+        e = e_base
+        e_re = e_base
     diag = np.diag(Q)
     i_star = int(np.argmin(diag))
     e_one = float(diag[i_star])
@@ -391,6 +487,8 @@ def diagnose_qubo_solution(Q, vec, energy=None, k=None):
     accepted = bool(energy_ok and k_ok)
     print("QUBO acceptance:")
     print(f"  |F*|={n_sel}" + (f"  target k={int(k)}  tol={k_tol}" if k is not None else ""))
+    if e_base is not None:
+        print(f"  energy on Q without λ_k = {e_base:.4f}  (penalised energy reported separately)")
     print(f"  energy reported={e:.4f}  recomputed FᵀQF={e_re:.4f}")
     print(f"  empty mask energy=0  best singleton Q[{i_star},{i_star}]={e_one:.4f}")
     print(
@@ -420,6 +518,7 @@ def diagnose_qubo_solution(Q, vec, energy=None, k=None):
         "energy": e,
         "energy_recomputed": e_re,
         "energy_singleton": e_one,
+        "energy_base": e_base,
         "n_better_off": n_better_off,
         "n_better_on": n_better_on,
         "n": n,
@@ -1423,6 +1522,69 @@ def _n_selected(
     return int(vec.sum()), vec, float(energy)
 
 
+def scan_alpha_cardinality(
+    I,
+    R,
+    k=50,
+    alphas=None,
+    num_reads=2,
+    seed=0,
+    solver=None,
+    timeout_ms=None,
+):
+    """Print |F*| and energy on a fixed α grid, then say whether k is reachable.
+
+    Bisection assumes |F*| rises smoothly with α. When a block of features
+    turns on together, |F*| steps over the target and no α yields a k-sized
+    optimum: every probe on one side of the step is small, every probe on the
+    other side is large, and the two sides can be degenerate in energy. Run
+    this before trusting an α* — a reported `jump` is the signal to switch on
+    ``lambda_k`` instead of tightening the search.
+    """
+    if alphas is None:
+        alphas = np.linspace(0.05, 0.95, 19)
+    k = int(k)
+    k_tol = 0 if k < 10 else max(2, k // 10)
+    rows = []
+    print(f"α scan for |F*| around k={k} (tol={k_tol}):")
+    for alpha in alphas:
+        n_sel, _, energy = _n_selected(
+            I, R, float(alpha), k,
+            num_reads=num_reads, seed=seed, solver=solver, timeout_ms=timeout_ms,
+        )
+        rows.append({"alpha": float(alpha), "n_sel": n_sel, "energy": energy})
+        print(f"  α={float(alpha):.4f}  |F*|={n_sel}  energy={energy:.4f}")
+    hit = [r for r in rows if abs(r["n_sel"] - k) <= k_tol]
+    jump = None
+    for lo_row, hi_row in zip(rows, rows[1:]):
+        lo_n, hi_n = lo_row["n_sel"], hi_row["n_sel"]
+        if min(lo_n, hi_n) < k - k_tol < k + k_tol < max(lo_n, hi_n):
+            gap = abs(hi_row["energy"] - lo_row["energy"])
+            denom = max(abs(lo_row["energy"]), abs(hi_row["energy"]), 1e-12)
+            jump = {
+                "alpha_lo": lo_row["alpha"], "alpha_hi": hi_row["alpha"],
+                "n_lo": lo_n, "n_hi": hi_n,
+                "energy_lo": lo_row["energy"], "energy_hi": hi_row["energy"],
+                "energy_gap_pct": 100.0 * gap / denom,
+            }
+            break
+    inert = inert_features(I, R)
+    if inert.size:
+        print(f"  inert features (I=0 and R row=0, ΔE≡0): {inert.size}")
+    if jump is not None:
+        print(
+            f"  JUMP: |F*| goes {jump['n_lo']} → {jump['n_hi']} between "
+            f"α={jump['alpha_lo']:.4f} and α={jump['alpha_hi']:.4f}, "
+            f"stepping over k={k}±{k_tol}. Energies differ by "
+            f"{jump['energy_gap_pct']:.3f}%."
+        )
+        print("  α cannot reach this k. Use lambda_k instead of a finer bisection.")
+    elif hit:
+        best = min(hit, key=lambda r: abs(r["n_sel"] - k))
+        print(f"  k is reachable near α={best['alpha']:.4f} (|F*|={best['n_sel']}).")
+    return {"rows": rows, "jump": jump, "reachable": bool(hit), "n_inert": int(inert.size)}
+
+
 def solve_qubo_target_k(
     I,
     R,
@@ -1434,6 +1596,7 @@ def solve_qubo_target_k(
     timeout_ms=None,
     bisect_reads=2,
     alpha_solver=None,
+    lambda_k="auto",
 ):
     """Bisect α ∈ [0, 1] so the unconstrained solution has about k ones.
 
@@ -1443,6 +1606,15 @@ def solve_qubo_target_k(
     Logs every probe (α, |F*|, energy). ``best_alpha`` is the probe with
     smallest |n_sel−k|, not the last tqdm midpoint.
 
+    That monotone assumption fails when a block of features switches on at one
+    α: |F*| then steps straight over k, probes on the two sides can sit within
+    a fraction of a percent in energy, and no α produces a k-sized optimum. In
+    that case bisection converges onto the step and reports a cardinality
+    failure. ``lambda_k`` is the way out — ``\"auto\"`` re-solves Q(α*) once with
+    the explicit λ_k(Σx − k)² term when the α search misses k, ``None``
+    restores the α-only behaviour, and a float pins λ_k. Runs that already land
+    inside the tolerance never reach the fallback.
+
     When ``solver=\"kaiwu_cim\"``, α-bisection defaults to classical tabu
     (``alpha_solver`` / ``default_alpha_solver_for``) and only the final Q(α*)
     is submitted to the photonic CIM — fewer cloud jobs, less noisy |F*|.
@@ -1450,7 +1622,9 @@ def solve_qubo_target_k(
     Returns
     -------
     vec, energy, alpha, Q, report
-        ``report`` is the dict from ``diagnose_qubo_solution``.
+        ``report`` is the dict from ``diagnose_qubo_solution``. When the
+        fallback fires, Q carries the penalty and ``report[\"energy_base\"]``
+        holds the energy on Q without it.
     """
     k = int(k)
     aliases = {
@@ -1539,4 +1713,29 @@ def solve_qubo_target_k(
                 flush=True,
             )
     report = diagnose_qubo_solution(Q, chosen, energy=chosen_e, k=k)
-    return chosen, chosen_e, best_alpha, Q, report
+    if report["k_ok"] or lambda_k is None:
+        return chosen, chosen_e, best_alpha, Q, report
+
+    lam = auto_lambda_k(I, best_alpha) if lambda_k == "auto" else float(lambda_k)
+    n_inert = int(inert_features(I, R).size)
+    print(
+        f"  α search missed k={k} (|F*|={report['n_sel']}). Re-solving Q(α*={best_alpha:.6f}) "
+        f"with λ_k={lam:.4f}·(Σx−k)²"
+        + (f"; {n_inert} inert features have ΔE≡0" if n_inert else ""),
+        flush=True,
+    )
+    Q_pen = build_qubo_matrix(I, R, alpha=best_alpha, k=k, lambda_k=lam)
+    vec_pen, e_pen = solve_qubo(
+        Q_pen, num_reads=num_reads, seed=seed, solver=solver, timeout_ms=timeout_ms
+    )
+    vec_pen = refine_to_cardinality(Q, vec_pen, k)
+    # Return Eq. (4) without λ_k. At |F*|=k the penalty is the constant −λ_k k²,
+    # which would make this energy incomparable with an α-only run.
+    e_base = _energy(Q, vec_pen)
+    report_pen = diagnose_qubo_solution(Q, vec_pen, energy=e_base, k=k)
+    report_pen["lambda_k"] = lam
+    print(
+        f"  λ_k mask |F*|={int(vec_pen.sum())}  Eq.(4) energy={e_base:.4f}",
+        flush=True,
+    )
+    return vec_pen, e_base, best_alpha, Q, report_pen
