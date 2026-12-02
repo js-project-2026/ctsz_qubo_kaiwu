@@ -284,6 +284,8 @@ def refine_to_cardinality(Q, x, k, max_swaps=2000):
         g -= Q[:, i]
     while int(x.sum()) < k:
         off = np.flatnonzero(x == 0)
+        if off.size == 0:
+            break
         j = int(off[np.argmin(d[off] + 2.0 * g[off])])
         x[j] = 1
         g += Q[:, j]
@@ -304,6 +306,38 @@ def refine_to_cardinality(Q, x, k, max_swaps=2000):
         x[j] = 1
         g += Q[:, j]
     return x
+
+
+def add_while_gain(Q, x, k, min_gain):
+    """Turn on features while the best one-bit ΔE is below ``-min_gain``.
+
+    Stops at k ones, or when every remaining feature is within ``min_gain`` of
+    zero on the unpenalised objective. A local minimum (no negative one-bit
+    move) is unchanged.
+    """
+    Q = np.asarray(Q, dtype=np.float64)
+    Q = 0.5 * (Q + Q.T)
+    x = np.asarray(x, dtype=np.int64).ravel().copy()
+    d = np.diag(Q)
+    g = Q @ x.astype(np.float64)
+    while int(x.sum()) < int(k):
+        off = np.flatnonzero(x == 0)
+        if off.size == 0:
+            break
+        delta = d[off] + 2.0 * g[off]
+        j_local = int(np.argmin(delta))
+        if delta[j_local] >= -float(min_gain):
+            break
+        j = int(off[j_local])
+        x[j] = 1
+        g += Q[:, j]
+    return x
+
+
+def _scatter_mask(n, active, mask):
+    full = np.zeros(int(n), dtype=int)
+    full[np.asarray(active, dtype=int)] = np.asarray(mask, dtype=int).ravel()
+    return full
 
 
 def _qubo_dict(Q, show_progress=False):
@@ -1545,6 +1579,18 @@ def scan_alpha_cardinality(
         alphas = np.linspace(0.05, 0.95, 19)
     k = int(k)
     k_tol = 0 if k < 10 else max(2, k // 10)
+    I = np.asarray(I, dtype=np.float64).ravel()
+    R = np.asarray(R, dtype=np.float64)
+    inert = inert_features(I, R)
+    if inert.size:
+        keep = np.ones(I.size, dtype=bool)
+        keep[inert] = False
+        print(
+            f"  dropping {inert.size} inert features before the α scan "
+            "(I=0 and R row=0, ΔE≡0)"
+        )
+        I = I[keep]
+        R = R[np.ix_(keep, keep)]
     rows = []
     print(f"α scan for |F*| around k={k} (tol={k_tol}):")
     for alpha in alphas:
@@ -1568,9 +1614,6 @@ def scan_alpha_cardinality(
                 "energy_gap_pct": 100.0 * gap / denom,
             }
             break
-    inert = inert_features(I, R)
-    if inert.size:
-        print(f"  inert features (I=0 and R row=0, ΔE≡0): {inert.size}")
     if jump is not None:
         print(
             f"  JUMP: |F*| goes {jump['n_lo']} → {jump['n_hi']} between "
@@ -1610,10 +1653,16 @@ def solve_qubo_target_k(
     α: |F*| then steps straight over k, probes on the two sides can sit within
     a fraction of a percent in energy, and no α produces a k-sized optimum. In
     that case bisection converges onto the step and reports a cardinality
-    failure. ``lambda_k`` is the way out — ``\"auto\"`` re-solves Q(α*) once with
-    the explicit λ_k(Σx − k)² term when the α search misses k, ``None``
-    restores the α-only behaviour, and a float pins λ_k. Runs that already land
-    inside the tolerance never reach the fallback.
+    failure.
+
+    Features with I = 0 and an all-zero redundancy row are removed before the
+    search and put back as zeros, so a flat gene cannot inflate |F*|. When the
+    α search is still short of k, genes are added only while their one-bit ΔE
+    on Eq. (4) is clearly negative. A λ_k solve that forces exactly k is
+    stored on ``report["forced_k_mask"]`` and is not the returned panel.
+    ``lambda_k=None`` skips that side solve. An explicit float, or ``\"auto\"``
+    when the α solution is larger than k, still trims the returned panel down
+    to k. Runs that already land inside the tolerance do neither.
 
     When ``solver=\"kaiwu_cim\"``, α-bisection defaults to classical tabu
     (``alpha_solver`` / ``default_alpha_solver_for``) and only the final Q(α*)
@@ -1622,9 +1671,9 @@ def solve_qubo_target_k(
     Returns
     -------
     vec, energy, alpha, Q, report
-        ``report`` is the dict from ``diagnose_qubo_solution``. When the
-        fallback fires, Q carries the penalty and ``report[\"energy_base\"]``
-        holds the energy on Q without it.
+        ``report`` is the dict from ``diagnose_qubo_solution``. ``Q`` and
+        ``energy`` are Eq. (4) without λ_k. ``vec`` has one entry per input
+        feature.
     """
     k = int(k)
     aliases = {
@@ -1646,6 +1695,32 @@ def solve_qubo_target_k(
             f"  hybrid α-search: alpha_solver={alpha_solver} → final_solver={solver}",
             flush=True,
         )
+    I_full = np.asarray(I, dtype=np.float64).ravel()
+    R_full = np.asarray(R, dtype=np.float64)
+    n_full = int(I_full.size)
+    inert = inert_features(I_full, R_full)
+    keep = np.ones(n_full, dtype=bool)
+    keep[inert] = False
+    active = np.flatnonzero(keep)
+    if inert.size:
+        print(
+            f"  dropping {inert.size} inert features before the solve "
+            "(I=0 and R row=0, ΔE≡0)",
+            flush=True,
+        )
+    I = I_full[active]
+    R = R_full[np.ix_(active, active)]
+
+    def _full(mask):
+        return _scatter_mask(n_full, active, mask)
+
+    if active.size == 0:
+        Q = build_qubo_matrix(I_full, R_full, alpha=0.5, k=k)
+        chosen = np.zeros(n_full, dtype=int)
+        report = diagnose_qubo_solution(Q, chosen, energy=0.0, k=k)
+        report["n_inert"] = int(inert.size)
+        report["forced_k_mask"] = None
+        return chosen, 0.0, 0.5, Q, report
     lo, hi = 0.0, 1.0
     best_vec = None
     best_alpha = 0.5
@@ -1712,30 +1787,57 @@ def solve_qubo_target_k(
                 f"over {solver} (|F*|={int(vec.sum())}, E={energy:.4f})",
                 flush=True,
             )
-    report = diagnose_qubo_solution(Q, chosen, energy=chosen_e, k=k)
+    min_gain = 0.01 * max(float(np.max(np.abs(np.diag(Q)))), 1e-12)
+    grown = add_while_gain(Q, chosen, k, min_gain)
+    n_added = int(grown.sum()) - int(chosen.sum())
+    if n_added:
+        chosen = grown
+        chosen_e = _energy(Q, chosen)
+        print(
+            f"  added {n_added} features with one-bit ΔE < -{min_gain:.4f}; "
+            f"|F*|={int(chosen.sum())}  energy={chosen_e:.4f}",
+            flush=True,
+        )
+    Q_full = build_qubo_matrix(I_full, R_full, alpha=best_alpha, k=k)
+    chosen_full = _full(chosen)
+    report = diagnose_qubo_solution(Q_full, chosen_full, energy=chosen_e, k=k)
+    report["n_inert"] = int(inert.size)
+    report["forced_k_mask"] = None
     if report["k_ok"] or lambda_k is None:
-        return chosen, chosen_e, best_alpha, Q, report
+        return chosen_full, chosen_e, best_alpha, Q_full, report
 
     lam = auto_lambda_k(I, best_alpha) if lambda_k == "auto" else float(lambda_k)
-    n_inert = int(inert_features(I, R).size)
+    short = int(chosen.sum()) < k
     print(
-        f"  α search missed k={k} (|F*|={report['n_sel']}). Re-solving Q(α*={best_alpha:.6f}) "
-        f"with λ_k={lam:.4f}·(Σx−k)²"
-        + (f"; {n_inert} inert features have ΔE≡0" if n_inert else ""),
+        f"  α search missed k={k} (|F*|={int(chosen.sum())}). "
+        f"λ_k={lam:.4f}·(Σx−k)²"
+        + ("  — panel stays short; forced-k is reported separately" if short else "  — trimming the panel down to k"),
         flush=True,
     )
     Q_pen = build_qubo_matrix(I, R, alpha=best_alpha, k=k, lambda_k=lam)
-    vec_pen, e_pen = solve_qubo(
+    vec_pen, _e_pen = solve_qubo(
         Q_pen, num_reads=num_reads, seed=seed, solver=solver, timeout_ms=timeout_ms
     )
     vec_pen = refine_to_cardinality(Q, vec_pen, k)
-    # Return Eq. (4) without λ_k. At |F*|=k the penalty is the constant −λ_k k²,
-    # which would make this energy incomparable with an α-only run.
     e_base = _energy(Q, vec_pen)
-    report_pen = diagnose_qubo_solution(Q, vec_pen, energy=e_base, k=k)
+    forced_full = _full(vec_pen)
+    if short:
+        report["forced_k_mask"] = forced_full
+        report["forced_k_energy"] = e_base
+        report["lambda_k"] = lam
+        print(
+            f"  FORCED-K (not the panel) |F*|={int(forced_full.sum())}  "
+            f"Eq.(4) energy={e_base:.4f}  indices={np.flatnonzero(forced_full).tolist()}",
+            flush=True,
+        )
+        return chosen_full, chosen_e, best_alpha, Q_full, report
+
+    report_pen = diagnose_qubo_solution(Q_full, forced_full, energy=e_base, k=k)
+    report_pen["n_inert"] = int(inert.size)
     report_pen["lambda_k"] = lam
+    report_pen["forced_k_mask"] = None
     print(
-        f"  λ_k mask |F*|={int(vec_pen.sum())}  Eq.(4) energy={e_base:.4f}",
+        f"  λ_k mask |F*|={int(forced_full.sum())}  Eq.(4) energy={e_base:.4f}",
         flush=True,
     )
-    return vec_pen, e_base, best_alpha, Q, report_pen
+    return forced_full, e_base, best_alpha, Q_full, report_pen
