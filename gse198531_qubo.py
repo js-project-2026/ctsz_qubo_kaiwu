@@ -237,6 +237,14 @@ def main():
     selected_idx = np.where(selected == 1)[0]
     print(f"α*={alpha:.4f}, energy={energy:.4f}, |F*|={len(selected_idx)}")
     print("QUBO selected genes:", [feature_names[i] for i in selected_idx])
+    forced_mask = report.get("forced_k_mask")
+    if forced_mask is not None:
+        forced_idx = np.flatnonzero(forced_mask)
+        print(
+            f"FORCED-K (not the panel) |F*|={len(forced_idx)} "
+            f"energy={report.get('forced_k_energy')}: "
+            f"{[feature_names[i] for i in forced_idx]}"
+        )
 
     extra = {}
     if COMPARE_KAIWU_TABU:

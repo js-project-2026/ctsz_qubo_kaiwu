@@ -82,6 +82,16 @@ print(f"α*={alpha:.4f}, energy={energy:.4f}, |F*|={len(selected_idx_qubo)}")
 print(f"QUBO selected indices: {selected_idx_qubo}")
 if feature_names is not None:
     print("QUBO selected genes:", [feature_names[i] for i in selected_idx_qubo])
+forced_mask = report.get("forced_k_mask")
+if forced_mask is not None:
+    forced_idx = np.flatnonzero(forced_mask)
+    forced_genes = (
+        [feature_names[i] for i in forced_idx] if feature_names is not None else forced_idx.tolist()
+    )
+    print(
+        f"FORCED-K (not the panel) |F*|={len(forced_idx)} "
+        f"energy={report.get('forced_k_energy')}: {forced_genes}"
+    )
 
 kaiwu_idx = None
 if COMPARE_KAIWU_TABU:

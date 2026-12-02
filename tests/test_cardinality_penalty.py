@@ -84,6 +84,35 @@ def test_fallback_returns_exactly_k_and_the_strongest_genes():
     assert abs(energy - _energy(Q, vec)) < 1e-8
 
 
+def test_a_short_panel_is_not_replaced_by_the_forced_set():
+    """Extra genes whose ΔE is ~0 stay off. The k-set is only a side report."""
+    I = np.array([1.0, 1.0, 1.0, 1.0, 0.05, 0.05, 0.0, 0.0])
+    R = np.zeros((8, 8))
+    R[4, :4] = R[:4, 4] = 2.0
+    R[5, :4] = R[:4, 5] = 2.0
+    vec, energy, _alpha, Q, report = solve_qubo_target_k(
+        I, R, k=6, solver="custom_sa", n_bisect=4, num_reads=1, lambda_k="auto", seed=0
+    )
+    chosen = np.flatnonzero(vec)
+    assert set(chosen.tolist()) == {0, 1, 2, 3}
+    assert vec[-2:].sum() == 0
+    assert not report["k_ok"]
+    forced = np.flatnonzero(report["forced_k_mask"])
+    assert forced.size == 6
+    assert report["forced_k_energy"] > energy
+    assert abs(energy - _energy(Q, vec)) < 1e-8
+
+
+def test_inert_genes_are_absent_from_the_returned_mask():
+    I, R = _two_basin()
+    vec, _energy_out, _alpha, _Q, report = solve_qubo_target_k(
+        I, R, k=4, solver="custom_sa", n_bisect=4, num_reads=1, lambda_k="auto", seed=1
+    )
+    assert vec.shape == I.shape
+    assert int(vec[inert_features(I, R)].sum()) == 0
+    assert report["n_inert"] == 12
+
+
 def test_refine_to_cardinality_hits_k_from_either_side():
     I, R = _two_basin(n_strong=6, n_inert=8, seed=5)
     Q = build_qubo_matrix(I, R, alpha=0.45, k=5)
